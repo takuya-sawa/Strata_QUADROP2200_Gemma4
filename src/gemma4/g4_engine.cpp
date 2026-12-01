@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -39,16 +40,21 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <new>
 #include <random>
 #include <string>
 #include <thread>
 #include <vector>
 #ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -62,7 +68,87 @@ constexpr int64_t kFattnStride = 256;   // ggml's CUDA flash-attn blocks; K/V mu
 constexpr int kBatch = 256;    // prompt tokens per graph
 constexpr int kMaxEmbdBatch = 1280;   // the most tokens one picture may take (the vision tower gives up to 1120)
 constexpr int kGraphNodes = 8192;   // the graph's node capacity; the engine builds ~2900 nodes per step
+constexpr uint64_t kKvHashOffset = 14695981039346656037ULL;
+constexpr uint64_t kKvHashPrime = 1099511628211ULL;
 std::vector<int32_t> g_stop{1, 106};   // <eos> and <turn|>, the end of a model turn
+
+struct KvCacheHeader {
+    char magic[8];
+    uint32_t version;
+    uint32_t kv_type;
+    uint32_t n_ctx;
+    uint32_t swa_cells;
+    uint32_t n_layers;
+    uint32_t reserved;
+    uint64_t token_count;
+    uint64_t model_size;
+    int64_t model_mtime_ns;
+    uint64_t model_path_hash;
+    uint64_t payload_hash;
+};
+static_assert(sizeof(KvCacheHeader) == 72, "unexpected KV cache header layout");
+
+uint64_t hash_bytes(uint64_t hash, const void* data, size_t size) {
+    const uint8_t* bytes = (const uint8_t*) data;
+    for (size_t i = 0; i < size; ++i) {
+        hash ^= bytes[i];
+        hash *= kKvHashPrime;
+    }
+    return hash;
+}
+
+uint64_t model_path_hash(const std::string& model) {
+    std::error_code ec;
+    const std::filesystem::path path = std::filesystem::weakly_canonical(model, ec);
+    const std::string canonical = ec ? model : path.string();
+    return hash_bytes(kKvHashOffset, canonical.data(), canonical.size());
+}
+
+std::string default_kv_cache_path(const std::string& model) {
+    std::filesystem::path root;
+#ifdef _WIN32
+    if (const char* local = std::getenv("LOCALAPPDATA")) root = local;
+    else if (const char* home = std::getenv("USERPROFILE")) root = std::filesystem::path(home) / "AppData" / "Local";
+#else
+    if (const char* xdg = std::getenv("XDG_CACHE_HOME")) root = xdg;
+    else if (const char* home = std::getenv("HOME")) root = std::filesystem::path(home) / ".cache";
+#endif
+    if (root.empty()) return {};
+    char leaf[32];
+    std::snprintf(leaf, sizeof(leaf), "%016llx.g4kv", (unsigned long long) model_path_hash(model));
+    return (root / "strata" / "gemma4" / leaf).string();
+}
+
+bool read_exact(FILE* f, void* data, size_t size) {
+    return size == 0 || std::fread(data, 1, size, f) == size;
+}
+
+bool write_exact(FILE* f, const void* data, size_t size) {
+    return size == 0 || std::fwrite(data, 1, size, f) == size;
+}
+
+FILE* create_private_cache_file(const std::string& path) {
+#ifndef _WIN32
+    const int fd = ::open(path.c_str(), O_CREAT | O_TRUNC | O_RDWR, S_IRUSR | S_IWUSR);
+    if (fd < 0) return nullptr;
+    if (::fchmod(fd, S_IRUSR | S_IWUSR) != 0) {
+        const int error = errno;
+        ::close(fd);
+        ::unlink(path.c_str());
+        errno = error;
+        return nullptr;
+    }
+    FILE* f = fdopen(fd, "w+b");
+    if (!f) {
+        const int error = errno;
+        ::close(fd);
+        errno = error;
+    }
+    return f;
+#else
+    return std::fopen(path.c_str(), "w+b");
+#endif
+}
 
 // The physical cores of this box and whether each of them has more than one hardware thread; 0 if unknowable.
 // ggml's CPU ops saturate the physical cores, so a worker per logical CPU only spins on the hyperthreads.
@@ -173,6 +259,10 @@ struct Engine {
     int n_threads_dec = 3;   // a decode step (see reexec_with_passive_wait for why the two phases differ)
     std::vector<int64_t> live;   // what the KV cache holds, by position (token ids; see image_key)
     std::vector<float> logits;
+    std::string kv_cache_path;
+    uint64_t model_size = 0;
+    int64_t model_mtime_ns = 0;
+    uint64_t model_path_hash_value = 0;
 
     // STRATA_G4_TIME: sums the time of each phase of forward() so the slow parts can be found. Off unless set.
     // [0] = a decode step (one token), [1] = a prefill batch (several tokens).
@@ -222,7 +312,192 @@ struct Engine {
         long long gpu_reserve_mib = 400;  // kept free for the compute buffers
         std::string kv_type = "q4_0";   // the KV cache's type: f16, q8_0 or q4_0
         bool op_offload = false;          // let the GPU run host-weight ops of big batches (weights copied per batch)
+        std::string kv_cache_path;
     };
+
+    void clear_kv_cache() {
+        live.clear();
+        for (int i = 0; i < 2; ++i)
+            if (kvbuf[i]) ggml_backend_buffer_clear(kvbuf[i], 0);
+    }
+
+    size_t cache_rows(size_t il) const {
+        return std::min<size_t>(live.size(), (size_t) kc[il]->ne[1]);
+    }
+
+    KvCacheHeader cache_header(uint64_t count, uint64_t payload_hash) const {
+        KvCacheHeader h{};
+        std::memcpy(h.magic, "SG4KV01", 7);
+        h.version = 1;
+        h.kv_type = (uint32_t) kv_type;
+        h.n_ctx = (uint32_t) n_ctx;
+        h.swa_cells = (uint32_t) swa_cells;
+        h.n_layers = (uint32_t) L.size();
+        h.token_count = count;
+        h.model_size = model_size;
+        h.model_mtime_ns = model_mtime_ns;
+        h.model_path_hash = model_path_hash_value;
+        h.payload_hash = payload_hash;
+        return h;
+    }
+
+    bool load_kv_cache() {
+        if (kv_cache_path.empty()) return false;
+        FILE* f = std::fopen(kv_cache_path.c_str(), "rb");
+        if (!f) {
+            if (errno == ENOENT)
+                std::fprintf(stderr, "strata-gemma4: KV cache miss (%s)\n", kv_cache_path.c_str());
+            else
+                std::fprintf(stderr, "strata-gemma4: cannot open KV cache (%s): %s\n",
+                             kv_cache_path.c_str(), std::strerror(errno));
+            return false;
+        }
+        KvCacheHeader h{};
+        bool ok = read_exact(f, &h, sizeof(h));
+        if (ok && (std::memcmp(h.magic, "SG4KV01", 7) != 0 || h.version != 1 ||
+                   h.kv_type != (uint32_t) kv_type || h.n_ctx != (uint32_t) n_ctx ||
+                   h.swa_cells != (uint32_t) swa_cells || h.n_layers != L.size() ||
+                   h.model_size != model_size || h.model_mtime_ns != model_mtime_ns ||
+                   h.model_path_hash != model_path_hash_value || h.token_count == 0 ||
+                   h.token_count > (uint64_t) n_ctx)) {
+            ok = false;
+        }
+        if (!ok) {
+            std::fclose(f);
+            std::fprintf(stderr, "strata-gemma4: ignoring invalid or mismatched KV cache (%s)\n", kv_cache_path.c_str());
+            return false;
+        }
+        std::error_code ec;
+        const uintmax_t file_size = std::filesystem::file_size(kv_cache_path, ec);
+        if (ec || file_size < sizeof(h)) ok = false;
+        uint64_t expected = sizeof(h) + h.token_count * sizeof(int64_t);
+        for (size_t il = 0; ok && il < L.size(); ++il) {
+            const uint64_t rows = std::min<uint64_t>(h.token_count, (uint64_t) kc[il]->ne[1]);
+            const uint64_t row_bytes = ggml_row_size(kv_type, kc[il]->ne[0]);
+            if (row_bytes == 0 || rows > (std::numeric_limits<uint64_t>::max() - expected) / (2 * row_bytes)) ok = false;
+            else expected += 2 * rows * row_bytes;
+        }
+        if (!ok || file_size != expected) {
+            std::fclose(f);
+            std::fprintf(stderr, "strata-gemma4: ignoring invalid or mismatched KV cache (%s)\n", kv_cache_path.c_str());
+            return false;
+        }
+
+        try {
+            live.resize((size_t) h.token_count);
+        } catch (const std::bad_alloc&) {
+            std::fclose(f);
+            std::fprintf(stderr, "strata-gemma4: insufficient memory to restore KV cache tokens\n");
+            return false;
+        }
+        ok = read_exact(f, live.data(), live.size() * sizeof(int64_t));
+        uint64_t hash = ok ? hash_bytes(kKvHashOffset, live.data(), live.size() * sizeof(int64_t)) : kKvHashOffset;
+        std::vector<uint8_t> chunk;
+        try {
+            chunk.resize(8 * 1024 * 1024);
+        } catch (const std::bad_alloc&) {
+            std::fclose(f);
+            clear_kv_cache();
+            std::fprintf(stderr, "strata-gemma4: insufficient memory to restore KV cache\n");
+            return false;
+        }
+        for (size_t il = 0; ok && il < L.size(); ++il) {
+            const size_t rows = cache_rows(il);
+            const size_t row_bytes = ggml_row_size(kv_type, kc[il]->ne[0]);
+            const size_t bytes = rows * row_bytes;
+            for (ggml_tensor* tensor : {kc[il], vc[il]}) {
+                for (size_t offset = 0; offset < bytes;) {
+                    const size_t n = std::min(chunk.size(), bytes - offset);
+                    if (!read_exact(f, chunk.data(), n)) { ok = false; break; }
+                    hash = hash_bytes(hash, chunk.data(), n);
+                    ggml_backend_tensor_set(tensor, chunk.data(), offset, n);
+                    offset += n;
+                }
+                if (!ok) break;
+            }
+        }
+        if (ok) {
+            const int trailing = std::fgetc(f);
+            ok = hash == h.payload_hash && trailing == EOF && !std::ferror(f);
+        }
+        std::fclose(f);
+        if (!ok) {
+            clear_kv_cache();
+            std::fprintf(stderr, "strata-gemma4: discarding unreadable or corrupt KV cache (%s)\n", kv_cache_path.c_str());
+            return false;
+        }
+        if (gpu) ggml_backend_synchronize(gpu);
+        ggml_backend_synchronize(cpu);
+        std::fprintf(stderr, "strata-gemma4: restored %zu tokens from KV cache (%s)\n", live.size(), kv_cache_path.c_str());
+        return true;
+    }
+
+    bool save_kv_cache(std::string& err) {
+        if (kv_cache_path.empty() || live.empty()) return true;
+        const std::filesystem::path path(kv_cache_path);
+        std::error_code ec;
+        if (!path.parent_path().empty()) std::filesystem::create_directories(path.parent_path(), ec);
+        if (ec) { err = "cannot create KV cache directory: " + ec.message(); return false; }
+        if (gpu) ggml_backend_synchronize(gpu);
+        ggml_backend_synchronize(cpu);
+        const std::string tmp = kv_cache_path + ".tmp";
+        FILE* f = create_private_cache_file(tmp);
+        if (!f) { err = "cannot create KV cache file: " + std::string(std::strerror(errno)); return false; }
+        KvCacheHeader h = cache_header(live.size(), 0);
+        bool ok = write_exact(f, &h, sizeof(h));
+        uint64_t hash = hash_bytes(kKvHashOffset, live.data(), live.size() * sizeof(int64_t));
+        if (ok) ok = write_exact(f, live.data(), live.size() * sizeof(int64_t));
+        std::vector<uint8_t> chunk;
+        try {
+            chunk.resize(8 * 1024 * 1024);
+        } catch (const std::bad_alloc&) {
+            std::fclose(f);
+            std::filesystem::remove(tmp, ec);
+            err = "insufficient memory to save KV cache";
+            return false;
+        }
+        for (size_t il = 0; ok && il < L.size(); ++il) {
+            const size_t rows = cache_rows(il);
+            const size_t row_bytes = ggml_row_size(kv_type, kc[il]->ne[0]);
+            const size_t bytes = rows * row_bytes;
+            for (ggml_tensor* tensor : {kc[il], vc[il]}) {
+                for (size_t offset = 0; offset < bytes;) {
+                    const size_t n = std::min(chunk.size(), bytes - offset);
+                    ggml_backend_tensor_get(tensor, chunk.data(), offset, n);
+                    hash = hash_bytes(hash, chunk.data(), n);
+                    if (!write_exact(f, chunk.data(), n)) { ok = false; break; }
+                    offset += n;
+                }
+                if (!ok) break;
+            }
+        }
+        h.payload_hash = hash;
+        if (ok && (std::fseek(f, 0, SEEK_SET) != 0 || !write_exact(f, &h, sizeof(h)))) ok = false;
+        if (std::fflush(f) != 0) ok = false;
+        if (std::fclose(f) != 0) ok = false;
+        if (!ok) {
+            if (gpu) ggml_backend_synchronize(gpu);
+            ggml_backend_synchronize(cpu);
+            std::filesystem::remove(tmp, ec);
+            err = "failed while writing KV cache: " + kv_cache_path;
+            return false;
+        }
+        std::filesystem::rename(tmp, path, ec);
+#ifdef _WIN32
+        if (ec) {
+            std::error_code remove_ec;
+            std::filesystem::remove(path, remove_ec);
+            ec.clear();
+            std::filesystem::rename(tmp, path, ec);
+        }
+#endif
+        if (ec) {
+            std::filesystem::remove(tmp, ec);
+            err = "cannot atomically publish KV cache: " + kv_cache_path;
+            return false;
+        }
+        return true;
+    }
 
     static size_t bytes_of(const strata::gemma4::TensorRef& r) {
         if (!r.info) return 0;
@@ -233,10 +508,23 @@ struct Engine {
 
     bool load(const std::string& path, const Options& opt, std::string& err) {
         if (!strata::gemma4::load_model(path, m, err)) return false;
+        kv_cache_path = opt.kv_cache_path;
         n_ctx = opt.ctx;
         n_threads = opt.threads;
         n_threads_dec = std::min(n_threads, decode_threads(n_threads));
         const auto& g = m.geometry;
+        model_size = m.file->shard(0).file_size();
+        const std::string model_file_path = m.file->shard(0).path();
+        std::error_code file_ec;
+        const auto model_write_time = std::filesystem::last_write_time(model_file_path, file_ec);
+        if (file_ec) {
+            std::fprintf(stderr, "strata-gemma4: KV cache disabled: cannot stat model file (%s)\n", model_file_path.c_str());
+            kv_cache_path.clear();
+        } else {
+            model_mtime_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 model_write_time.time_since_epoch()).count();
+            model_path_hash_value = model_path_hash(model_file_path);
+        }
         if (opt.kv_type == "f16") kv_type = GGML_TYPE_F16;
         else if (opt.kv_type == "q8_0") kv_type = GGML_TYPE_Q8_0;
         else if (opt.kv_type == "q4_0") kv_type = GGML_TYPE_Q4_0;
@@ -399,6 +687,7 @@ struct Engine {
                     (long long) expert_layers_total * g.n_experts,
                     (long long) (gpu_expert_bytes >> 20), gpu_expert_layers, expert_layers_total);
         std::fflush(stdout);
+        load_kv_cache();
         return true;
     }
 
@@ -865,6 +1154,11 @@ struct Serve {
             if (stop.load()) { finish = "cancel"; break; }
             if (!E.step(nx)) { E.live.clear(); finish = "error"; break; }
         }
+        if (std::strcmp(finish, "error") != 0) {
+            std::string cache_err;
+            if (!E.save_kv_cache(cache_err))
+                std::fprintf(stderr, "strata-gemma4: could not persist KV cache: %s\n", cache_err.c_str());
+        }
         const double decode_ms = ms_since(d0);
         std::printf("DONE %lld %zu %.1f %.1f %s 0 0 %lld 0 0 0 0 0.0 %lld 0\n", produced, total, prompt_ms, decode_ms,
                     finish, (long long) reused, (long long) fresh);
@@ -911,6 +1205,7 @@ int strata::gemma4::run(int argc, char** argv) {
     reexec_with_passive_wait(argc, argv);
     std::string model, tokens, dump;
     Engine::Options opt;
+    bool kv_cache_cli = false;
     opt.threads = (int) std::max(1u, std::thread::hardware_concurrency());
     {   // ggml's CPU kernels scale with the physical cores; the extra logical CPUs only add spin and cache traffic
         int tpc = 0;
@@ -935,6 +1230,8 @@ int strata::gemma4::run(int argc, char** argv) {
         else if (a == "--kv-type") opt.kv_type = next();
         else if (a == "--gpu-mem") opt.gpu_mem_mib = std::atoll(next().c_str());
         else if (a == "--gpu-reserve") opt.gpu_reserve_mib = std::atoll(next().c_str());
+        else if (a == "--kv-cache") { opt.kv_cache_path = next(); kv_cache_cli = true; }
+        else if (a == "--no-kv-cache") { opt.kv_cache_path.clear(); kv_cache_cli = true; }
         else if (a == "--offload-ops") opt.op_offload = true;
         else if (a == "--tokens") tokens = next();
         else if (a == "--dump-logits") dump = next();
@@ -947,13 +1244,28 @@ int strata::gemma4::run(int argc, char** argv) {
             std::fprintf(stderr, "strata-gemma4: ignoring %s%s%s\n", a.c_str(), val ? " " : "", val ? argv[i + 1] : "");
             if (val) ++i;
         } else {
-            std::fprintf(stderr, "usage: strata-gemma4 --model GGUF [--max-context 4096] [--threads N] [--no-gpu] [--kv-type q4_0] [--gpu-mem MiB] "
+            std::fprintf(stderr, "usage: strata-gemma4 --model GGUF [--max-context 4096] [--threads N] [--no-gpu] [--kv-type q4_0] [--kv-cache FILE|--no-kv-cache] [--gpu-mem MiB] "
                                  "[--gpu-reserve MiB] (--serve | --tokens IDS [--max-new 64] [--dump-logits F])\n");
             return 2;
         }
     }
     if (model.empty()) { std::fprintf(stderr, "strata-gemma4: --model is required\n"); return 2; }
     if (ctx < 64 || threads < 1) { std::fprintf(stderr, "strata-gemma4: bad --max-context / --threads\n"); return 2; }
+    if (!kv_cache_cli) {
+        if (const char* configured = std::getenv("STRATA_G4_KV_CACHE")) {
+            const std::string value(configured);
+            if (value.empty() || value == "off" || value == "0" || value == "disabled")
+                opt.kv_cache_path.clear();
+            else
+                opt.kv_cache_path = value;
+        } else {
+            opt.kv_cache_path = default_kv_cache_path(model);
+        }
+    }
+    if (opt.kv_cache_path.empty() && (kv_cache_cli || std::getenv("STRATA_G4_KV_CACHE")))
+        std::fprintf(stderr, "strata-gemma4: disk KV cache disabled\n");
+    else if (opt.kv_cache_path.empty())
+        std::fprintf(stderr, "strata-gemma4: disk KV cache unavailable (set HOME/LOCALAPPDATA or STRATA_G4_KV_CACHE)\n");
     Engine E;
     std::string err;
     try {
@@ -972,7 +1284,8 @@ int strata::gemma4::run(int argc, char** argv) {
     int64_t fresh = 0, reused = 0;
     const auto t0 = Clock::now();
     if (!E.read(ids, fresh, reused)) { std::fprintf(stderr, "strata-gemma4: the forward pass failed\n"); return 1; }
-    std::fprintf(stderr, "prompt: %zu tokens in %.0f ms\n", ids.size(), ms_since(t0));
+    std::fprintf(stderr, "prompt: %zu tokens = %lld reused + %lld read in %.0f ms\n", ids.size(),
+                 (long long) reused, (long long) fresh, ms_since(t0));
     if (!dump.empty()) {
         if (FILE* f = std::fopen(dump.c_str(), "wb")) {
             std::fwrite(E.logits.data(), sizeof(float), E.logits.size(), f);
@@ -988,6 +1301,9 @@ int strata::gemma4::run(int argc, char** argv) {
         if (is_stop(nx) || produced + 1 == n_gen) { ++produced; break; }
         if (!E.step(nx)) { std::fprintf(stderr, "\nstrata-gemma4: the forward pass failed\n"); return 1; }
     }
+    std::string cache_err;
+    if (!E.save_kv_cache(cache_err))
+        std::fprintf(stderr, "strata-gemma4: could not persist KV cache: %s\n", cache_err.c_str());
     std::printf("\n");
     std::fprintf(stderr, "decode: %d tokens in %.0f ms (%.2f tok/s)\n", produced, ms_since(d0),
                  1000.0 * produced / std::max(1.0, ms_since(d0)));

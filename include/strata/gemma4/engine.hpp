@@ -5,7 +5,8 @@
 
 namespace strata::gemma4 {
 
-/// Command line: --model / --native GGUF, --max-context N, --threads N, --no-gpu, --gpu-mem MiB, --gpu-reserve MiB, --serve | --tokens IDS [--max-new N]
+/// Command line: --model / --native GGUF, --max-context N, --threads N, --no-gpu, --gpu-mem MiB, --gpu-reserve MiB,
+/// [--kv-cache FILE | --no-kv-cache], --serve | --tokens IDS [--max-new N]
 /// [--stop-ids IDS] [--dump-logits FILE].  Returns the process exit code.
 int run(int argc, char** argv);
 

@@ -68,6 +68,8 @@ Retested on 2026-11-25 through the running `http://localhost:8089/v1` API: Quadr
 
 The short test uses the three prompts in [`tools/ab_engine.py`](tools/ab_engine.py) twice each; the fixed long test uses `long_prompt(1861)` from that file. It ran once after the short tests, not as a cold OS/model-load test. The VS Code figures come from the live API records: the model was already loaded, the first long prompt was mostly uncached, and follow-ups reused the same conversation prefix. Speed varies with load and warm-up.
 
+The Gemma 4 engine now persists its KV state locally after each completed request and restores it on the next launch, so an unchanged VS Code prefix can be reused across engine restarts. See [the P2200/Gemma 4 guide](docs/P2200_GEMMA4.md) for the cache location and opt-out setting; the disk cache contains local prompt-derived state.
+
 **Previous measurements: 2026-11-18** (the API then used `:8088`, Strata 0.1.59.1):
 
 | Situation | Measured |
