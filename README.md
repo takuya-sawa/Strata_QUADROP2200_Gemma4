@@ -16,6 +16,12 @@
 <h3 align="center">Fork build: Gemma 4 26B-A4B on a 5 GB Quadro P2200</h3>
 <p align="center">One weak PC, one local model server. 古い PC 1 台で Gemma 4 26B-A4B をローカル起動するフォーク。</p>
 
+**Old hardware can still run local LLMs:** this fork runs Gemma 4 26B-A4B locally on an Ivy Bridge CPU without AVX2, 16 GB RAM, and a 5 GB Pascal GPU. It exposes an OpenAI-compatible API usable from VS Code. The model is split between GPU and CPU, so the first processing of a long prompt can be slow; KV cache reuse speeds up matching follow-up prompts.
+
+**古いハードウェアでもローカルLLMは動きます。** AVX2なしのIvy Bridge CPU、メモリ16GB、VRAM 5GBのPascal世代GPUでGemma 4 26B-A4Bを実行し、VS Codeから利用できます。長いプロンプトの初回処理には時間がかかりますが、続きの会話ではKVキャッシュを再利用できます。
+
+The tested GPU is the Quadro P2200. GTX 1070 and 1080 are also Pascal-generation GPUs, but **have not been tested here**; compatibility and performance are not guaranteed. / 動作を確認したGPUはQuadro P2200です。GTX 1070・1080は同じPascal世代ですが、**この環境では未検証**です。
+
 <p align="center">
   <a href="#the-machine"><b>The machine</b></a> ·
   <a href="#measured-speed"><b>Measured speed</b></a> ·
@@ -68,7 +74,7 @@ Retested on 2026-11-25 through the running `http://localhost:8089/v1` API: Quadr
 
 The short test uses the three prompts in [`tools/ab_engine.py`](tools/ab_engine.py) twice each; the fixed long test uses `long_prompt(1861)` from that file. It ran once after the short tests, not as a cold OS/model-load test. The VS Code figures come from the live API records: the model was already loaded, the first long prompt was mostly uncached, and follow-ups reused the same conversation prefix. Speed varies with load and warm-up.
 
-The Gemma 4 engine now persists its KV state locally after each completed request and restores it on the next launch, so an unchanged VS Code prefix can be reused across engine restarts. See [the P2200/Gemma 4 guide](docs/P2200_GEMMA4.md) for the cache location and opt-out setting; the disk cache contains local prompt-derived state.
+To reduce VS Code response latency, the Gemma 4 engine keeps the KV cache in memory and reuses the matching prefix of a subsequent request instead of processing it again. It also saves that state to disk after a request and restores it on the next engine launch, allowing reuse across restarts. The first prefill is still required, and disk saving adds overhead; the measurements above were taken before disk persistence was added and are not a benchmark of restart reuse. See [the P2200/Gemma 4 guide](docs/P2200_GEMMA4.md) for the cache location and opt-out setting; the disk cache contains local prompt-derived state.
 
 **Previous measurements: 2026-11-18** (the API then used `:8088`, Strata 0.1.59.1):
 
