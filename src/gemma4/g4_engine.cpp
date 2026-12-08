@@ -20,6 +20,7 @@
 
 #include "strata/gemma4/model.hpp"
 #include "strata/qwen35/sampling.hpp"
+#include "strata/spec/suffix_drafter.hpp"
 
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -211,6 +212,22 @@ void reexec_with_passive_wait(int argc, char** argv) {
 #endif
 }
 bool is_stop(int32_t t) { return std::find(g_stop.begin(), g_stop.end(), t) != g_stop.end(); }
+
+// The n-gram prompt-lookup drafter (--ngram, default on): its knobs and counters, shared by serve and --tokens.
+// Off with --ngram 0 or STRATA_G4_NGRAM=0.  A warm-up of a few tokens keeps a repeated short phrase from being
+// drafted off itself (the prompt just read); the first accepted token is counted as a hit only after that.
+struct NgramCfg {
+    int max_draft = 32;   ///< the widest proposal (--ngram-max K; 0 = no drafting)
+    int warmup = 8;       ///< no hit is claimed before this many tokens have been generated
+};
+struct NgramStats {
+    long long accepted = 0, offered = 0, hits = 0, lookups = 0;   // the DONE line's draft counters
+};
+inline bool ngram_enabled() {
+    const char* env = std::getenv("STRATA_G4_NGRAM");
+    if (env && (env[0] == '0' || env[0] == 'o')) return false;
+    return true;
+}
 
 // A piece of a prompt: text tokens, or the embeddings of a picture (read as one batch).
 struct Segment {
@@ -1060,8 +1077,45 @@ struct Serve {
     std::condition_variable cv;
     std::deque<std::string> lines;
     bool eof = false;
+    NgramCfg ng;
 
-    explicit Serve(Engine& e) : E(e) {}
+    explicit Serve(Engine& e, NgramCfg cfg = {}) : E(e), ng(cfg) {}
+
+    // The n-gram prompt-lookup pass: the tokens that followed the prompt's (or the accepted output's) current suffix
+    // are proposed, fed through the model one at a time, and kept while they agree with what the model itself
+    // would generate (sampled token, or argmax when temperature <= 0); the first disagreement stops the pass.
+    // The output stays bit-identical to drafting nothing - a draft is only accepted when it is what the model
+    // would have generated anyway - so this only saves forward passes.
+    void ngram_pass(const std::vector<int32_t>& ids, strata::qwen35::Sampling& smp, std::mt19937_64& rng,
+                    std::vector<int32_t>& hist, long long& produced, long long max_new, const char*& finish,
+                    strata::spec::SuffixDrafter& dr, NgramStats& st) {
+        if (ng.max_draft <= 0 || ids.empty() || (int64_t) ids.size() < ng.warmup) return;
+        int32_t draft[256] = {};
+        const int n = dr.propose((int) std::min<int64_t>(ng.max_draft, max_new - produced), draft);
+        if (n <= 0) return;
+        ++st.lookups;
+        int kept = 0;
+        while (kept < n) {
+            if (is_stop(draft[kept])) break;   // never commit a stop token: the model's own sample stays authoritative
+            // One sample call decides: its result is the draft check when the draft agrees (the call is not wasted -
+            // it is the token the pass commits), and the loop's next normal sample when it does not.
+            const int32_t want = sample(E.logits, smp, hist, rng);
+            if (draft[kept] != want) break;
+            ++st.accepted;
+            if ((int64_t) hist.size() >= ng.warmup) ++st.hits;
+            const int32_t tok = draft[kept];
+            std::printf("T %d\n", tok);
+            std::fflush(stdout);
+            ++produced;
+            hist.push_back(tok);
+            dr.append(tok);
+            ++kept;
+            if (produced >= max_new) break;
+            if (stop.load()) { finish = "cancel"; break; }
+            if (!E.step(tok)) { finish = "error"; E.live.clear(); break; }
+        }
+        st.offered += kept;
+    }
 
     void request(const std::string& line) {
         const bool gene = line.rfind("GENE ", 0) == 0;
@@ -1141,7 +1195,13 @@ struct Serve {
         const auto d0 = Clock::now();
         long long produced = 0;
         const char* finish = "length";
+        strata::spec::SuffixDrafter dr(3, 32, (size_t) E.n_ctx + (size_t) max_new + 4096);
+        NgramStats ngst;
+        dr.append(ids.data(), ids.size());
         for (;;) {
+            ngram_pass(ids, smp, rng, hist, produced, max_new, finish, dr, ngst);
+            if (std::strcmp(finish, "length") != 0) break;
+            if (produced >= max_new) break;
             const auto s0 = Clock::now();
             const int32_t nx = sample(E.logits, smp, hist, rng);
             E.tm.add_sample(1, ms_since(s0));
@@ -1149,19 +1209,24 @@ struct Serve {
             std::fflush(stdout);
             ++produced;
             hist.push_back(nx);
+            dr.append(nx);
             if (is_stop(nx)) { finish = "stop"; break; }
             if (produced >= max_new) break;
             if (stop.load()) { finish = "cancel"; break; }
             if (!E.step(nx)) { E.live.clear(); finish = "error"; break; }
         }
+        if (ngst.accepted > 0)
+            std::fprintf(stderr, "strata-gemma4: n-gram: %lld tokens drafted, %lld accepted (%.1f%%)\n", ngst.offered,
+                         ngst.accepted, ngst.offered > 0 ? 100.0 * (double) ngst.accepted / (double) ngst.offered : 0.0);
         if (std::strcmp(finish, "error") != 0) {
             std::string cache_err;
             if (!E.save_kv_cache(cache_err))
                 std::fprintf(stderr, "strata-gemma4: could not persist KV cache: %s\n", cache_err.c_str());
         }
         const double decode_ms = ms_since(d0);
-        std::printf("DONE %lld %zu %.1f %.1f %s 0 0 %lld 0 0 0 0 0.0 %lld 0\n", produced, total, prompt_ms, decode_ms,
-                    finish, (long long) reused, (long long) fresh);
+        std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %lld %lld %lld 0 0 0.0 %lld 0\n", produced, total, prompt_ms,
+                    decode_ms, finish, ngst.accepted, ngst.offered, (long long) reused, ngst.hits, ngst.lookups,
+                    (long long) fresh);
         std::fflush(stdout);
         std::fprintf(stderr, "strata-gemma4: %lld generated in %.0f ms (%.2f tok/s) (%s)\n", produced, decode_ms,
                      decode_ms > 0 ? 1000.0 * (double) produced / decode_ms : 0.0, finish);
@@ -1216,6 +1281,8 @@ int strata::gemma4::run(int argc, char** argv) {
     int& threads = opt.threads;
     int n_gen = 64;
     bool serve = false;
+    NgramCfg ngram;
+    if (!ngram_enabled()) ngram.max_draft = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -1238,13 +1305,16 @@ int strata::gemma4::run(int argc, char** argv) {
         else if (a == "--stop-ids") g_stop = parse_ids(next().c_str());
         else if (a == "--serve") serve = true;
         else if (a == "--greedy") {}
+        else if (a == "--ngram") { ngram.max_draft = std::max(0, std::atoi(next().c_str())); }
+        else if (a == "--ngram-max") { ngram.max_draft = std::max(0, std::atoi(next().c_str())); }
+        else if (a == "--ngram-min") {}   // the drafter's min match is fixed at 3
         else if (a.rfind("--", 0) == 0) {
             // the callers (strata's own command line, serve/server.py) pass options this engine does not have
             const bool val = i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0;
             std::fprintf(stderr, "strata-gemma4: ignoring %s%s%s\n", a.c_str(), val ? " " : "", val ? argv[i + 1] : "");
             if (val) ++i;
         } else {
-            std::fprintf(stderr, "usage: strata-gemma4 --model GGUF [--max-context 4096] [--threads N] [--no-gpu] [--kv-type q4_0] [--kv-cache FILE|--no-kv-cache] [--gpu-mem MiB] "
+            std::fprintf(stderr, "usage: strata-gemma4 --model GGUF [--max-context 4096] [--threads N] [--no-gpu] [--kv-type q4_0] [--kv-cache FILE|--no-kv-cache] [--gpu-mem MiB] [--ngram K] "
                                  "[--gpu-reserve MiB] (--serve | --tokens IDS [--max-new 64] [--dump-logits F])\n");
             return 2;
         }
@@ -1275,7 +1345,7 @@ int strata::gemma4::run(int argc, char** argv) {
         return 1;
     }
     if (serve) {
-        Serve sv(E);
+        Serve sv(E, ngram);
         return sv.run();
     }
     const std::vector<int32_t> ids = parse_ids(tokens.c_str());
@@ -1294,10 +1364,34 @@ int strata::gemma4::run(int argc, char** argv) {
     }
     const auto d0 = Clock::now();
     int produced = 0;
-    for (; produced < n_gen; ++produced) {
+    // --tokens is greedy, so the n-gram drafts can be checked against the argmax: the same scheme serve uses
+    strata::spec::SuffixDrafter dr(3, 32, (size_t) ctx + (size_t) n_gen + 4096);
+    NgramStats ngst;
+    dr.append(ids.data(), ids.size());
+    while (produced < n_gen) {
+        std::vector<int32_t> draft(ngram.max_draft > 0 ? (size_t) ngram.max_draft : 0);
+        const int n = ngram.max_draft > 0 ? dr.propose(n_gen - produced, draft.data()) : 0;
+        if (n > 0 && (int64_t) dr.size() >= ngram.warmup) {
+            ++ngst.lookups;
+            int kept = 0;
+            while (kept < n && produced < n_gen) {
+                if (is_stop(draft[kept]) || draft[kept] != argmax(E.logits)) break;
+                ++ngst.accepted;
+                std::printf("%s%d", produced ? " " : "", draft[kept]);
+                std::fflush(stdout);
+                ++produced;
+                dr.append(draft[kept]);
+                ++kept;
+                if (produced >= n_gen) break;
+                if (!E.step(draft[kept])) { std::fprintf(stderr, "\nstrata-gemma4: the forward pass failed\n"); return 1; }
+            }
+            ngst.offered += kept;
+            if (produced >= n_gen) break;
+        }
         const int32_t nx = argmax(E.logits);
         std::printf("%s%d", produced ? " " : "", nx);
         std::fflush(stdout);
+        dr.append(nx);
         if (is_stop(nx) || produced + 1 == n_gen) { ++produced; break; }
         if (!E.step(nx)) { std::fprintf(stderr, "\nstrata-gemma4: the forward pass failed\n"); return 1; }
     }

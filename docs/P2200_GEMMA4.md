@@ -153,6 +153,29 @@ python3 tools/gemma4_server.py ~/models/gemma-4-26B_q4_0-it.gguf \
 
 `gemma4_server.py` が知らない引数はエンジンにそのまま渡ります (`--no-gpu`、`--kv-type` など)。
 
+### 思考モード (enable_thinking)
+
+リクエストが求めたときだけ、モデルは `<|think|>` 付きで「考え」から書き始めます (既定はオフ。オフのときは空の思考チャンネルになるため、普通の回答は思考トークンを 1 つも使いません)。求め方のいずれか:
+
+```bash
+# vLLM / llama.cpp 準拠の書き方
+curl ... -d '{"messages":[{"role":"user","content":"..."}], "chat_template_kwargs":{"enable_thinking":true}}'
+# reasoning_effort ("none" 以外ならオン)
+curl ... -d '{"messages":[...], "reasoning_effort":"medium"}'
+# Anthropic 形式
+curl ... -d '{"messages":[...], "thinking":{"type":"enabled","budget_tokens":1024}}'
+```
+
+ストリームの `delta.reasoning` (または思考部分の `content`) に思考が流れ、`content` には answer だけが入ります (`strip_channels` が思考チャンネルを取り除くため、answer は途中から表示されます)。思考はモデル本来の出力そのもので、このマシンでは思考 1 トークン = 普通の 1 トークン (4〜11 token/s) です。`max_tokens` は思考 + answer の合計になる点に注意してください (思考で尽きる前に切れます)。
+
+### n-gram (プロンプト検索) ドラフト
+
+エンジンは既定で n-gram プロンプト検索ドラフト (`strata::spec::SuffixDrafter`、重みなし・CPU・マイクロ秒) を使います。出力がプロンプトを引用・複製する種類の依頼 (翻訳、写経、長いコードの一部分の繰り返し、同一文の再質問など) では、前に読んだ続きを drafter が当てて先送りし、モデルが 1 回の forward pass でまとめて検証します。**出力はドラフトなしと完全に同一** (ドラフトはモデルが自分で生成するはずだったトークンと一致したときだけ採用され、最初の不一致でやめます) ので、速くなるのは引用系の依頼だけです。
+
+- `--ngram K`: 1 回の提案の最大長 (既定 32、`--ngram 0` でオフ)
+- 環境変数 `STRATA_G4_NGRAM=0` でもオフにできます
+- `/metrics` の `hit_rate` とエンジンログの `n-gram: N tokens drafted, M accepted` で確認できます
+
 ## 4. VS Code / ツールからつながぐ
 
 VS Code では `chatLanguageModels.json` (Setting: **Language Models: Chat Language Models** → Edit in Settings JSON) に追加します。`apiKey` は何らかの文字列なら受理されます。

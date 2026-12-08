@@ -57,6 +57,29 @@ STOP_TOKENS = ("<eos>", "<turn|>", "<|tool_response>")   # the end of a turn; th
 # the prompt leaves in the context, as every request is.
 DEFAULT_MAX_TOKENS = 4096
 
+
+def thinking_wanted(req: dict) -> bool:
+    """Whether the model thinks (the template's `<|think|>` / empty thought channel).  Off unless the request asks:
+    `chat_template_kwargs.enable_thinking` (the vLLM / llama.cpp convention), a `reasoning_effort` that is not
+    "none", or Anthropic's `thinking: {type: "enabled", ...}`.  Off means an immediate empty thought channel, as the
+    model was tuned for, so a plain answer costs no thinking tokens."""
+    ctk = req.get("chat_template_kwargs")
+    if isinstance(ctk, dict):
+        if ctk.get("enable_thinking") is False:
+            return False
+        if "enable_thinking" in ctk:
+            return bool(ctk["enable_thinking"])
+    effort = req.get("reasoning_effort") or (ctk.get("reasoning_effort") if isinstance(ctk, dict) else None)
+    if isinstance(effort, str) and effort:
+        return effort != "none"
+    thinking = req.get("thinking")
+    if isinstance(thinking, dict):
+        if thinking.get("type") == "enabled":
+            return True
+        if thinking.get("type") == "disabled":
+            return False
+    return False
+
 PAGE = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>Gemma 4 (Strata)</title>
 <style>body{font:16px system-ui;max-width:800px;margin:0 auto;padding:12px;display:flex;flex-direction:column;height:100vh;box-sizing:border-box}
@@ -522,7 +545,10 @@ def make_handler(engine: Engine, tok: Tokenizer, template: ChatTemplate, stop_id
             try:
                 req = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
                 tools = req.get("tools") or None
-                text = template.render(req["messages"], tools)
+                try:
+                    text = template.render(req["messages"], tools, enable_thinking=thinking_wanted(req))
+                except ValueError as e:
+                    return self._error(400, f"bad request: {e}")
                 images = message_images(req["messages"])
                 ids, prompt_file = None, None
                 if images:

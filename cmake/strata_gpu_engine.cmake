@@ -594,7 +594,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(strata-gemma4 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   if(STRATA_GEMMA4_GGML_DIR AND EXISTS "${STRATA_GEMMA4_GGML_DIR}/build/bin/libggml.so")
     target_include_directories(strata-gemma4 BEFORE PRIVATE "${STRATA_GEMMA4_GGML_DIR}/ggml/include")
-    target_link_libraries(strata-gemma4 PRIVATE strata_artifact Threads::Threads
+    target_link_libraries(strata-gemma4 PRIVATE strata_artifact strata_spec Threads::Threads
       "${STRATA_GEMMA4_GGML_DIR}/build/bin/libggml-cuda.so" "${STRATA_GEMMA4_GGML_DIR}/build/bin/libggml-cpu.so"
       "${STRATA_GEMMA4_GGML_DIR}/build/bin/libggml-base.so")
     set_target_properties(strata-gemma4 PROPERTIES BUILD_RPATH "${STRATA_GEMMA4_GGML_DIR}/build/bin")
@@ -610,7 +610,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       set_target_properties(strata-gemma4-vision PROPERTIES BUILD_RPATH "${STRATA_GEMMA4_GGML_DIR}/build/bin")
     endif()
   else()
-    target_link_libraries(strata-gemma4 PRIVATE strata_artifact ggml-cpu ggml-base Threads::Threads)
+    target_link_libraries(strata-gemma4 PRIVATE strata_artifact strata_spec ggml-cpu ggml-base Threads::Threads)
     message(STATUS "strata-gemma4: CPU only (set STRATA_GEMMA4_GGML_DIR for the GPU)")
   endif()
   target_compile_definitions(strata PRIVATE STRATA_HAVE_GEMMA4=1)

@@ -7,7 +7,7 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 from unittest.mock import patch
 
-from gemma4_server import Engine, Stats, make_handler
+from gemma4_server import Engine, Stats, make_handler, thinking_wanted
 
 
 class FakeProcess:
@@ -33,8 +33,45 @@ class FakeTokenizer:
 
 
 class FakeTemplate:
-    def render(self, messages, tools):
+    def __init__(self):
+        self.seen_enable_thinking = []
+
+    def render(self, messages, tools, enable_thinking=False):
+        self.seen_enable_thinking.append(enable_thinking)
         return "prompt"
+
+
+class ThinkingTest(unittest.TestCase):
+    def test_thinking_wanted(self):
+        self.assertFalse(thinking_wanted({"messages": []}))
+        self.assertTrue(thinking_wanted({"chat_template_kwargs": {"enable_thinking": True}}))
+        self.assertFalse(thinking_wanted({"chat_template_kwargs": {"enable_thinking": False}}))
+        self.assertTrue(thinking_wanted({"reasoning_effort": "medium"}))
+        self.assertFalse(thinking_wanted({"reasoning_effort": "none"}))
+        self.assertTrue(thinking_wanted({"chat_template_kwargs": {"reasoning_effort": "high"}}))
+        self.assertTrue(thinking_wanted({"thinking": {"type": "enabled", "budget_tokens": 1024}}))
+        self.assertFalse(thinking_wanted({"thinking": {"type": "disabled"}}))
+
+    def test_enable_thinking_reaches_the_template(self):
+        template = FakeTemplate()
+        for i, (extra, wanted) in enumerate((({}, False), ({"chat_template_kwargs": {"enable_thinking": True}}, True))):
+            with patch("gemma4_server.subprocess.Popen", FakeProcess):
+                engine = Engine("strata", f"model{i}", 1024, [])
+            stats = Stats(1024)
+            server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(
+                engine, FakeTokenizer(), template, (99,), "test", stats, None, experts=128))
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            self.addCleanup(thread.join)
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            base = f"http://127.0.0.1:{server.server_port}"
+            body = {"messages": [{"role": "user", "content": "hi"}], **extra}
+            request = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                             headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(request) as response:
+                self.assertEqual(response.status, 200)
+        self.assertEqual(template.seen_enable_thinking, [False, True])
 
 
 class MonitorTest(unittest.TestCase):
