@@ -998,6 +998,16 @@ if(STRATA_BUILD_HY4)
   endif()
 endif()
 
+# ---- strata-glimmer: Meta Muse-Glimmer 1.5 30B GGUF + DFlash-2 + Vision engine (src/glimmer, vendored from upstream 715c2c3b1) ----
+# OFF by default so the existing P2200 Gemma 4 build is unchanged; the engine is self-contained (needs only
+# include/strata/quant/strata-quant-common.h and third_party/stb) and adds its own strata-glimmer executable.
+# On this fork's Pascal card build it with -DSTRATA_BUILD_GLIMMER=ON -DCMAKE_CUDA_ARCHITECTURES=61 and a
+# gcc-12 host compiler (nvcc 12.2 refuses gcc 13+). See docs/UPSTREAM_ENGINE_v0.1.92.ja.md.
+option(STRATA_BUILD_GLIMMER "Build strata-glimmer: Meta Muse-Glimmer 1.5 30B native CUDA engine (upstream src/glimmer)" OFF)
+if(STRATA_BUILD_GLIMMER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/glimmer/CMakeLists.txt")
+  add_subdirectory(src/glimmer glimmer)
+endif()
+
 # ---- strata-inkling: standalone Inkling-2-Mini (.strata v1.1) shape-engine binary (CMake component `inkling2`) ----
 option(STRATA_BUILD_INKLING "Build strata-inkling: Inkling-2-Mini (.strata v1.1) looped MoE engine (alias of STRATA_BUILD_INKLING2)" ON)
 option(STRATA_BUILD_INKLING2 "Build strata-inkling: Inkling-2-Mini (.strata v1.1) looped MoE engine + Vision + 1..64 continuous batching" ON)
