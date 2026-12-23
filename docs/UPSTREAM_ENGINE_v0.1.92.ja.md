@@ -15,14 +15,38 @@ Pascal 向けには本家エンジンに sm_61 DP4A パスと planner クラス�
 - `src/glimmer` は自己完結型で、外部依存は `include/strata/quant/strata-quant-common.h` と
   `third_party/stb` のみ (両方このフォークに存在)。
 - CUDA 12.2 + **gcc-12** (nvcc 12.2 の host 上限) + `-DCMAKE_CUDA_ARCHITECTURES=61` で
-  standalone ビルド成功。`strata-glimmer --version` → `0.1.90 (muse-glimmer)`。
+  ビルド成功 (`-DSTRATA_BUILD_GLIMMER=ON`、既存の `build-local-p2200/` 設定に追加)。
+  `strata-glimmer --version` → `0.1.69 (muse-glimmer)` (ルート CMake の版を継承)。
 - 非 AVX2 CPU 向けに base TU は `-msse4.2 -mno-avx2`、AVX2/AVX-512 TU は別ファイルで
   ランタイム CPU selector が使い分ける設計。
-- 既知の制約: `glimmer_unit_tests` の `test_vision_cuda_parity` は VRAM 5 GB では
-  weight cache 条件を満たせず fail (環境依存、推論本体とは無関係)。
 
-## 今後の統合方針
+### P2200 実機での推論確認 (2026-12-23)
 
-1. `strata-glimmer` ターゲットをフォークのルート CMake にOption付きで追加 (既存ターゲット不変)。
-2. Muse-Glimmer 1.5 GGUF を ~/models/ に取得し、P2200 + 16 GB RAM の hybrid CPU/GPU 構成で実測。
-3. エンジン全体 (0.1.69 → 0.1.92、約 4,100 コミット) のルートツリーへの統合は別段階で検討。
+モデル: `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf` (10.2 GiB、ISTA-DASLab) +
+DFlash-2 drafter (未使用、`--draft`  なし) を ~/models/ に取得。
+
+| 項目 | 結果 |
+| --- | --- |
+| 起動 | OK。hybrid CPU+GPU FFN (34/52 レベル split、RAM 4.0 GiB、CPU workers 3)、VRAM 3.96 GiB、KV q4_1(global)+fp16(SWA)、ctx 131072 |
+| 生成 (`--serve-stdio`、3 token 入力 → 16 token) | 完了。prefill 26.3 s、decode 合計 88 s (**0.17 tok/s**) |
+| 判定 | **動くが実用速度ではない**。5 GB VRAM + 16 GB RAM + PCIe Gen1 の構成では 30B dense の hybrid 実行は遅く、Gemma 4 26B-A4B MoE (約 8-12 tok/s) とは桁が違う。DFlash-2 drafter やより小さい量子化でも体感改善は限定的と推定 |
+
+`--serve` (line protocol) の `PREFILL` は pos0>0 を空キャッシュに要求すると
+"gap exceeds initialized KV extent" で拒否される (仕様どおり。stdio JSON 経路は正常)。
+`glimmer_unit_tests` の `test_vision_cuda_parity` は VRAM 5 GB では weight cache
+条件を満たせず fail (環境依存、推論本体とは無関係)。
+
+** conclusion: P2200 では Muse Glimmer 1.5 は「動くが実用的でない」ため、
+日常利用は Gemma 4 のまま。** エンジンは OPT-IN のまま同梱し、必要になってから
+使う形にする。
+
+## 現在の状態 (2026-12-23)
+
+- `src/glimmer` (Meta Muse-Glimmer 1.5 30B、本家 0.2.38 追加の Cleanroom エンジン) を
+  フォークのルートツリーに取り込み、`-DSTRATA_BUILD_GLIMMER=ON` の OPT-IN ターゲット
+  `strata-glimmer` として構築・実機確認済み (P2200、CUDA 12.2 + gcc-12 + sm_61)。
+  詳細: [UPSTREAM_ENGINE_v0.1.92.ja.md](UPSTREAM_ENGINE_v0.1.92.ja.md)。
+- ルートエンジン本体 (`strata`, `strata-gemma4`) の v0.1.92 への更新は未着手。
+  計画は [ENGINE_MERGE_PLAN_0.1.92.ja.md](ENGINE_MERGE_PLAN_0.1.92.ja.md)。
+
+## P2200 での確認結果 (2026-12-23、strata-glimmer)
