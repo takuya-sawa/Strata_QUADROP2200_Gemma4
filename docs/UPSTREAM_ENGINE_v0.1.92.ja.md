@@ -41,6 +41,25 @@ DFlash-2 drafter (未使用、`--draft`  なし) を ~/models/ に取得。
 日常利用は Gemma 4 のまま。** エンジンは OPT-IN のまま同梱し、必要になってから
 使う形にする。
 
+### DFlash-2 drafter での再検証 (2026-12-24、P2200)
+
+会社で Q4 + llama.cpp が 6 t/s だった件について、このマシンで
+`--draft dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` (drafter 1.75 GB) と
+`--suffix 0` (n-gram drafter 無効) の組み合わせを同じ 3 token → 16 token
+ベンチで再実行:
+
+| 構成 | prefill | decode | 結果 |
+| --- | --- | --- | --- |
+| drafter なし (2026-12-23) | 16.0 s | 85.9 s (0.17 tok/s) | 完了 |
+| DFlash-2 + suffix 無効 | — | — | **10 分以上かかって 16 token 完走せず** |
+
+drafter は「引用・反復」のある出力でしか当たらない上、外したときの検証コストが
+このマシン (CPU FFN 49/52 レベル、i5-3470) では痛く、**むしろ遅くなる**ことを確認。
+drafter なしの 0.17 tok/s がこの環境での最速。結論は変わらない: **Gemma 4 のまま**。
+
+会社 3070 で再挑戦する場合は [GLIMMER_ON_RTX3070.ja.md](GLIMMER_ON_RTX3070.ja.md)
+(sm_86 ビルド手順。drafter は閾値を上げてから試すこと)。
+
 ## 現在の状態 (2026-12-23)
 
 - `src/glimmer` (Meta Muse-Glimmer 1.5 30B、本家 0.2.38 追加の Cleanroom エンジン) を
