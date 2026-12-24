@@ -1,10 +1,12 @@
 # エンジン統合の計画: v0.1.69 (0.2.22) → v0.1.92 (0.2.40)
 
-Status: **planning** (2026-12-23)。Muse-Glimmer の統合 (別タスク) は完了済みで、
+Status: **on-hold** (2026-12-24)。Muse-Glimmer の統合 (別タスク) は完了済みで、
 `strata-glimmer` は [src/glimmer](../src/glimmer) として OPT-IN ビルドで動きます
 ([UPSTREAM_ENGINE_v0.1.92.ja.md](UPSTREAM_ENGINE_v0.1.92.ja.md))。
-このドキュメントは**ルートエンジン本体** (`strata`, `strata-gemma4` など) を本家
-0.1.92 まで更新する際の作業計画です。
+ただし P2200 (0.17 tok/s) と RTX 3070 の実機確認で Glimmer が実用レベルに
+ならなかったため、Gemma 4 継続の判断。このドキュメントは**ルートエンジン本体**
+(`strata`, `strata-gemma4` など) を本家 0.1.92 まで更新する際の作業計画であり、
+必要になってから実行する。
 
 ## 現状の差分 (2026-12-23 計測)
 

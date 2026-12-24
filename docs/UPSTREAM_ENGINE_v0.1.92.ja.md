@@ -36,7 +36,8 @@ DFlash-2 drafter (未使用、`--draft`  なし) を ~/models/ に取得。
 `glimmer_unit_tests` の `test_vision_cuda_parity` は VRAM 5 GB では weight cache
 条件を満たせず fail (環境依存、推論本体とは無関係)。
 
-** conclusion: P2200 では Muse Glimmer 1.5 は「動くが実用的でない」ため、
+**結論: P2200 では Muse Glimmer 1.5 は「動くが実用的でない」。
+さらに 2026-12-24 に公司の RTX 3070 (8 GB) でも試したが実用にならず、
 日常利用は Gemma 4 のまま。** エンジンは OPT-IN のまま同梱し、必要になってから
 使う形にする。
 
@@ -48,5 +49,5 @@ DFlash-2 drafter (未使用、`--draft`  なし) を ~/models/ に取得。
   詳細: [UPSTREAM_ENGINE_v0.1.92.ja.md](UPSTREAM_ENGINE_v0.1.92.ja.md)。
 - ルートエンジン本体 (`strata`, `strata-gemma4`) の v0.1.92 への更新は未着手。
   計画は [ENGINE_MERGE_PLAN_0.1.92.ja.md](ENGINE_MERGE_PLAN_0.1.92.ja.md)。
-
-## P2200 での確認結果 (2026-12-23、strata-glimmer)
+  Glimmer が実用レベルで動かないことが判明したため (上記)、ルートエンジンの
+  フルマージも当面見送り。
